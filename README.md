@@ -16,11 +16,11 @@ Alvik Debug connected over USB during a wheel test. The dashboard shows live dis
 
 ## Quick start
 
-1. Clone the repository or download and extract it. Keep `Run-Alvik-Debug.cmd` beside the `app` folder.
+1. Clone the repository or choose **Code > Download ZIP** on GitHub and extract it. Keep `Run-Alvik-Debug.cmd` beside the `app` folder.
 2. Turn on the Alvik, connect it via USB and close Arduino Lab or any other serial monitor. Keep attached servo horns clear because the Alvik library centers both servo outputs during initialization.
 3. Double-click `Run-Alvik-Debug.cmd` and select **Connect**. The app automatically selects a single detected Arduino Nano ESP32. If needed, select or enter its COM port.
 
-Lift both wheels before enabling wheel tests. Wheel commands take effect immediately and time out after 10 seconds by default. Select **Stop** or press **Esc** to stop the wheels.
+Lift both wheels before enabling wheel tests. The wheels respond immediately, and each test run stops after 10 seconds by default. Select **Stop** or press **Esc** to stop the wheels during a test.
 
 Connecting interrupts the running program and soft-resets the MicroPython interpreter. The diagnostics run in RAM and leave the board’s files and firmware in place. Power-cycle the Alvik to restart its normal startup program.
 
