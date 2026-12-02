@@ -4,11 +4,9 @@
 
 Alvik Debug is a Windows desktop app for checking a physical Arduino Alvik. The dashboard shows live battery, distance, motion, touch, wheel speed and odometry readings. It also lets you test the wheels, onboard RGB LEDs, servo outputs and an optional Grove VL53L0X distance sensor.
 
-<!--
-![Alvik Debug dashboard showing live sensor readings](docs/images/alvik-debug.png)
+![Alvik Debug dashboard showing live distance, motion, and wheel readings](docs/images/alvik-debug.png)
 
-The Alvik tab displays the robot’s sensor readings and provides access to wheel and LED tests.
--->
+Alvik Debug connected over USB during a wheel test. The dashboard shows live distance readings, motion plots, and measured wheel speeds.
 
 ## Requirements
 
