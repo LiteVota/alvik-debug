@@ -1,11 +1,15 @@
-"""Transfer diagnostics to the MicroPython raw REPL and poll from a worker thread."""
+"""Upload diagnostics by USB and poll over USB or Wi-Fi from a worker thread."""
 
 from contextlib import suppress
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
 from queue import Empty
+from secrets import token_bytes
+import socket
 from time import monotonic, sleep
 
+from board.wifi_wire import AuthenticatedLink, WIFI_PORT
 from windows_serial import SerialPort
 
 
@@ -111,11 +115,8 @@ class RawRepl:
         self.read_until(b"\x04", deadline)
 
     def execute(self, source, timeout=5):
-        if not self.at_prompt:
-            raise RuntimeError("MicroPython raw REPL is out of sync")
         deadline = monotonic() + timeout
-        self.at_prompt = False
-        self.send_code(source.encode("utf-8"), deadline)
+        self.launch(source, deadline)
         stdout = self.read_until(b"\x04", deadline)
         stderr = self.read_until(b"\x04", deadline)
         if self.read_exact(1, deadline) != b">":
@@ -130,6 +131,15 @@ class RawRepl:
                     return reply
         raise BoardError("MicroPython returned no diagnostic data")
 
+    def launch(self, source, deadline):
+        if not self.at_prompt:
+            raise RuntimeError("MicroPython raw REPL is out of sync")
+        self.at_prompt = False
+        self.send_code(source.encode("utf-8"), deadline)
+
+    def command(self, action, value):
+        return self.execute(f"emit(run_command({action!r}, {value!r}))")
+
     def close(self):
         try:
             with suppress(OSError):
@@ -140,11 +150,65 @@ class RawRepl:
             self.serial.close()
 
 
-def run_session(port, requests, messages, stop):
-    """Keep the COM handle and all board I/O on one background thread."""
+class WifiConnection:
+    def __init__(self, link, key):
+        self.link = link
+        self.channel = AuthenticatedLink(link, key)
+
+    def command(self, action, value):
+        self.channel.send([action, value])
+        reply = self.channel.receive()
+        if not isinstance(reply, dict):
+            raise BoardError("Invalid Wi-Fi diagnostic response")
+        if "error" in reply:
+            raise BoardError(reply["error"])
+        if not isinstance(reply.get("result"), dict):
+            raise BoardError("Missing Wi-Fi diagnostic data")
+        return reply["result"]
+
+    def close(self):
+        self.link.close()
+
+
+def start_wifi(board, credentials, stop):
+    for filename in ("wifi_wire.py", "wifi_service.py"):
+        source = (BOARD_DIR / filename).read_text(encoding="utf-8")
+        board.execute(source + "\nemit({})")
+    ssid, password = (value.encode("utf-8") for value in credentials)
+    result = board.execute(f"emit(prepare_wifi({ssid!r}.decode(), {password!r}.decode()))", timeout=22)
+    if stop.is_set():
+        return None, None
+    address = str(IPv4Address(result["address"]))
+    key = token_bytes(32)
+    board.launch(f"serve_wifi({address!r}, {key!r})", monotonic() + 5)
+    deadline = monotonic() + 5
+    while True:
+        try:
+            link = socket.create_connection((address, WIFI_PORT), timeout=1)
+            break
+        except OSError:
+            if stop.is_set() or monotonic() >= deadline:
+                raise
+            sleep(0.1)
+    try:
+        link.settimeout(4)
+        wifi = WifiConnection(link, key)
+        info = wifi.command("ready", None)
+    except BaseException:
+        link.close()
+        raise
+    info["wifi_address"] = address
+    # Sending Ctrl-C or leaving the raw REPL would interrupt the foreground service.
+    board.serial.close()
+    return wifi, info
+
+
+def run_session(port, requests, messages, stop, credentials=None):
+    """Keep both transports and all board I/O on one background thread."""
     board = None
     ready = False
     driver_loaded = False
+    wifi_setup = False
     wheel_running = False
     try:
         board = RawRepl(port)
@@ -152,11 +216,23 @@ def run_session(port, requests, messages, stop):
             return
         info = board.execute((BOARD_DIR / "board_probe.py").read_text(encoding="utf-8"), timeout=15)
         ready = True
+        if credentials is not None:
+            if stop.is_set():
+                return
+            wifi_setup = True
+            driver = (BOARD_DIR / "vl53l0x.py").read_text(encoding="utf-8")
+            board.execute(driver + "\nemit({})", timeout=10)
+            driver_loaded = True
+            wifi, wifi_info = start_wifi(board, credentials, stop)
+            if wifi is None:
+                return
+            board, info = wifi, wifi_info
+            credentials = None
         messages.put(("ready", info))
         next_sample = monotonic() + SAMPLE_INTERVAL
         while not stop.is_set():
             if monotonic() >= next_sample:
-                sample = board.execute(f"emit(telemetry(robot, {wheel_running!r}))")
+                sample = board.command("sample", wheel_running)
                 messages.put(("sample", sample))
                 if wheel_running and sample["wheel"] != "wheel_running":
                     wheel_running = False
@@ -172,15 +248,13 @@ def run_session(port, requests, messages, stop):
                 name, target = value
                 valid_target = target is None or (type(target) is int and 0 <= target <= 180)
                 if name in SERVO_CHANNELS and valid_target and info["capabilities"].get(name):
-                    result = board.execute(f"emit(test_servo(robot, {name!r}, {target!r}))")
+                    result = board.command("servo", (name, target))
                 else:
                     result = {"test": "test_unavailable"}
                 messages.put(("servo", result))
             elif action == "wheels":
                 if info["capabilities"].get("wheel"):
-                    left, right, limit = value
-                    command = f"emit(wheel_run.set_targets({left!r}, {right!r}, {limit!r}))"
-                    status = board.execute(command)["wheel"]
+                    status = board.command("wheels", value)["wheel"]
                 else:
                     status = "test_unavailable"
                 wheel_running = status == "wheel_running"
@@ -190,27 +264,34 @@ def run_session(port, requests, messages, stop):
                 valid = (side in ("left", "right") and len(rgb) == 3
                          and all(type(channel) is int and channel in (0, 1) for channel in rgb))
                 if valid and not wheel_running and info["capabilities"].get(f"led_{side}"):
-                    status = board.execute(f"emit(set_led(robot, {side!r}, {rgb!r}))")["led"]
+                    status = board.command("led", (side, rgb))["led"]
                 else:
                     status = "test_unavailable"
                 messages.put(("led", status))
             elif action == "external":
-                source = f"emit(configure_external(robot, {value!r}))"
-                if value and not driver_loaded:
-                    source = (BOARD_DIR / "vl53l0x.py").read_text(encoding="utf-8") + "\n" + source
-                result = board.execute(source, timeout=10)
-                if value:
+                if value != "off" and not driver_loaded:
+                    driver = (BOARD_DIR / "vl53l0x.py").read_text(encoding="utf-8")
+                    board.execute(driver + "\nemit({})", timeout=10)
                     driver_loaded = True
+                result = board.command("external", value)
                 messages.put(("external", result))
     except (OSError, RuntimeError, ValueError) as error:
-        messages.put(("error", ("timeout" if isinstance(error, TimeoutError) else "usb_error",
-                                str(error))))
+        error_key = "wifi_error" if wifi_setup else "usb_error"
+        if isinstance(error, TimeoutError) and (not wifi_setup or isinstance(board, WifiConnection)):
+            error_key = "timeout"
+        messages.put(("error", (error_key, str(error))))
     finally:
         try:
             if board is not None:
-                if ready and board.at_prompt:
+                if isinstance(board, WifiConnection):
+                    with suppress(OSError, RuntimeError, ValueError):
+                        board.command("close", None)
+                elif ready and board.at_prompt:
                     with suppress(OSError, RuntimeError, ValueError):
                         board.execute("emit(stop_robot())", timeout=3)
+                    if wifi_setup:
+                        with suppress(OSError, RuntimeError, ValueError):
+                            board.execute("stop_wifi(); emit({})", timeout=3)
                 board.close()
         finally:
             messages.put(("closed", None))
