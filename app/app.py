@@ -9,6 +9,8 @@ import webbrowser
 from board_connection import SERVO_CHANNELS, WHEEL_LIMIT_SECONDS, run_session
 from plots import AccelerationPlot, DistancePlot, GyroPlot, TouchPanel, finite_number
 from ui_text import COLORS_DE, DISTANCE_SECTORS, GROUPS, TEXT
+from wifi_dialog import WifiDialog
+from wifi_profile import forget_profile, save_profile
 from windows_serial import PORT_NAME, list_ports
 
 
@@ -16,6 +18,7 @@ MISSING = "—"
 LANGUAGES = ("English", "Deutsch")
 UPDATER_URL = "https://alvikupdate.arduino.cc/"
 SIDES = ("left", "right")
+EXTERNAL_FIELDS = ("external_mm", "external_2_mm")
 
 
 class Dashboard:
@@ -30,6 +33,7 @@ class Dashboard:
         self.pending = None
         self.closing = False
         self.updater_after_disconnect = False
+        self.wifi_setup = None
         self.messages = Queue()
         self.labels = []
         self.sensor_fields = {}
@@ -43,6 +47,7 @@ class Dashboard:
         self.led_controls = {}
         self.servos_enabled = tk.BooleanVar(root, False)
         self.external = tk.BooleanVar(root, False)
+        self.external_mux = tk.BooleanVar(root, False)
         self.servo_targets = {name: tk.DoubleVar(root, 90) for name in SERVO_CHANNELS}
         self.servo_controls = {}
 
@@ -67,7 +72,7 @@ class Dashboard:
     def build(self):
         top = ttk.Frame(self.root, padding=(12, 12, 12, 4))
         top.grid(sticky="ew")
-        top.columnconfigure(4, weight=1)
+        top.columnconfigure(5, weight=1)
         self.caption(ttk.Label(top), "port").grid(row=0, column=0, sticky="w")
         self.port_box = ttk.Combobox(top, width=15)
         self.port_box.grid(row=0, column=1, padx=6, sticky="w")
@@ -75,13 +80,15 @@ class Dashboard:
         self.refresh_button.grid(row=0, column=2, sticky="w")
         self.connection = ttk.Button(top, command=self.connect)
         self.connection.grid(row=0, column=3, padx=6, sticky="w")
-        self.caption(ttk.Label(top), "language").grid(row=0, column=5, padx=6, sticky="e")
+        self.wifi_button = self.caption(ttk.Button(top, command=self.connect_wifi), "wifi_button")
+        self.wifi_button.grid(row=0, column=4, sticky="w")
+        self.caption(ttk.Label(top), "language").grid(row=0, column=6, padx=6, sticky="e")
         self.language = ttk.Combobox(top, values=LANGUAGES, state="readonly", width=10)
         self.language.current(self.lang)
-        self.language.grid(row=0, column=6, sticky="e")
+        self.language.grid(row=0, column=7, sticky="e")
         self.language.bind("<<ComboboxSelected>>", self.translate)
         notes = ttk.Frame(top)
-        notes.grid(row=1, column=0, columnspan=7, sticky="ew", pady=(4, 0))
+        notes.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(4, 0))
         self.caption(ttk.Label(notes), "open_hint").pack(side="left", padx=(0, 12))
         self.caption(ttk.Label(notes), "connect_hint").pack(side="right")
 
@@ -156,7 +163,9 @@ class Dashboard:
         grove_panel = self.sensor_group(grove_column, GROUPS[-1])
         external = ttk.Checkbutton(grove_panel, variable=self.external, command=self.set_external)
         self.external_switch = self.caption(external, "external_toggle")
-        self.external_switch.grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        self.external_switch.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        self.mux_switch = self.caption(ttk.Checkbutton(grove_panel, variable=self.external_mux), "external_mux")
+        self.mux_switch.grid(row=3, column=0, columnspan=2, sticky="w")
 
     def panel(self, parent, heading):
         panel = self.caption(ttk.LabelFrame(parent, padding=8), heading)
@@ -286,6 +295,14 @@ class Dashboard:
         if self.phase != "disconnected":
             self.disconnect()
             return
+        self.start_session()
+
+    def connect_wifi(self):
+        setup = WifiDialog(self.root, self.t).result
+        if setup is not None:
+            self.start_session(setup)
+
+    def start_session(self, wifi_setup=None):
         selection = self.port_box.get().strip()
         if selection in ("", self.t("auto")):
             ports = self.refresh_ports()
@@ -303,10 +320,12 @@ class Dashboard:
             self.render()
             return
         self.phase = "connecting"
+        self.wifi_setup = wifi_setup
         self.notice = ("", "")
         self.requests = Queue()
         self.stop = Event()
-        Thread(target=run_session, args=(self.port, self.requests, self.messages, self.stop)).start()
+        credentials = wifi_setup[:2] if wifi_setup else None
+        Thread(target=run_session, args=(self.port, self.requests, self.messages, self.stop, credentials)).start()
         self.render()
 
     def disconnect(self):
@@ -366,7 +385,10 @@ class Dashboard:
         self.render()
 
     def set_external(self):
-        self.request("external", self.external.get())
+        mode = "off"
+        if self.external.get():
+            mode = "dual" if self.external_mux.get() else "single"
+        self.request("external", mode)
 
     def set_led(self, side):
         rgb = tuple(int(channel.get()) for channel in self.led_channels[side])
@@ -430,6 +452,7 @@ class Dashboard:
                     self.root.destroy()
                     return
                 self.phase = "disconnected"
+                self.wifi_setup = None
                 self.info = {}
                 self.snapshot = {}
                 self.pending = None
@@ -455,13 +478,23 @@ class Dashboard:
             elif kind == "ready":
                 self.phase = "connected"
                 self.info = value
+                if self.wifi_setup:
+                    ssid, password, remember = self.wifi_setup
+                    self.wifi_setup = None
+                    try:
+                        if remember:
+                            save_profile(ssid, password)
+                        else:
+                            forget_profile()
+                    except (OSError, ValueError):
+                        self.notice = ("wifi_profile_error", "")
             elif kind == "sample":
                 self.snapshot = value
                 self.gyro_plot.record(value["readings"].get("gyroscope_xyz"))
-                if self.external.get() and not self.pending and "external_mm" in value["errors"]:
+                if self.external.get() and not self.pending and not value["external_active"]:
                     self.external.set(False)
                     if not self.wheel_active:
-                        self.notice = ("external_error", value["errors"]["external_mm"])
+                        self.notice = ("external_error", "")
                 self.render_sensors()
             elif kind == "servo":
                 self.pending = None
@@ -487,12 +520,16 @@ class Dashboard:
             elif kind == "external":
                 self.pending = None
                 self.external.set(value["external"])
-                reason = "external_ready" if value["external"] else "external_off"
-                self.notice = (value.get("reason", reason), value.get("detail", ""))
-                if not value["external"]:
-                    self.snapshot.get("readings", {}).pop("external_mm", None)
-                    self.snapshot.get("errors", {}).pop("external_mm", None)
-                    self.render_sensors()
+                count, expected = value.get("count", 0), value.get("expected", 0)
+                reason = "external_off"
+                if expected:
+                    reason = "external_ready" if count == expected else "external_partial" if count else "external_error"
+                self.notice = (reason, "")
+                for field in EXTERNAL_FIELDS:
+                    self.snapshot.get("readings", {}).pop(field, None)
+                    self.snapshot.get("errors", {}).pop(field, None)
+                self.snapshot.setdefault("errors", {}).update(value.get("errors", {}))
+                self.render_sensors()
             elif kind == "error":
                 self.phase = "disconnecting"
                 self.notice = value
@@ -503,10 +540,16 @@ class Dashboard:
         idle = self.phase == "disconnected"
         connected = self.phase == "connected"
         status = self.t(self.phase)
-        self.status.configure(text=f"{status} · {self.port}" if connected else status)
+        if connected:
+            address = self.info.get("wifi_address")
+            status += f" · Wi-Fi {address}" if address else f" · USB {self.port}"
+        elif self.phase == "connecting" and self.wifi_setup:
+            status = self.t("wifi_connecting")
+        self.status.configure(text=status)
         self.connection.configure(text=self.t("connect" if idle else "disconnect"),
                                   state="disabled" if self.phase == "disconnecting" else "normal")
         self.updater.configure(state="disabled" if self.phase == "disconnecting" else "normal")
+        self.wifi_button.configure(state="normal" if idle else "disabled")
         for widget in (self.port_box, self.refresh_button):
             widget.configure(state="normal" if idle else "disabled")
         notice, detail = self.notice
@@ -545,12 +588,14 @@ class Dashboard:
                 widget.configure(state=state)
         self.external_switch.configure(
             state="normal" if accessories_ready and capabilities.get("external") else "disabled")
+        self.mux_switch.configure(state="normal" if not self.pending and not self.external.get() else "disabled")
 
     def show_details(self):
         detail = self.notice[1]
         errors = self.snapshot.get("errors", {})
         if not detail:
-            errors_text = [f"{key} — {error}" for key, error in errors.items()]
+            tof_labels = {key: title[self.lang] for key, *title in GROUPS[-1][1]}
+            errors_text = [f"{tof_labels.get(key, key)} — {error}" for key, error in errors.items()]
             detail = "\n".join(errors_text)
         if detail:
             messagebox.showinfo(self.t("details"), detail, parent=self.root)
