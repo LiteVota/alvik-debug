@@ -57,8 +57,11 @@ def sensor_snapshot(robot):
     return readings, unavailable, errors
 
 
-external_sensor = None
-external_error = None
+EXTERNAL_FIELDS = ("external_mm", "external_2_mm")
+TOF_ADDRESS = 0x29
+MUX_ADDRESS = 0x70
+external_sensors = {}
+external_errors = {}
 WHEEL_LEASE_MS = 1200
 WHEEL_LIMIT_SECONDS = 10
 
@@ -194,37 +197,71 @@ def ready_report(device):
 def telemetry(device, renew_wheels=False):
     if not device.is_on():
         raise RuntimeError("The Alvik is switched off.")
-    global external_sensor, external_error
     status = wheel_run.status(renew_wheels)
     readings, unavailable, errors = sensor_snapshot(device)
-    if external_sensor is not None:
+    for key, (channel, sensor) in tuple(external_sensors.items()):
         try:
-            distance = external_sensor.range
-            readings["external_mm"] = distance if 0 < distance <= 2000 else None
+            if channel is None:
+                distance = sensor.range
+            else:
+                try:
+                    select_mux(device.i2c, 1 << channel)
+                    distance = sensor.range
+                finally:
+                    select_mux(device.i2c, 0)
+            readings[key] = distance if 0 < distance <= 2000 else None
         except Exception as error:
-            external_error = str(error) or type(error).__name__
-            external_sensor = None
-    if external_error:
-        errors["external_mm"] = external_error
-    return {"readings": readings, "unavailable": unavailable, "errors": errors, "wheel": status}
+            external_errors[key] = str(error) or type(error).__name__
+            del external_sensors[key]
+    errors.update(external_errors)
+    return {"readings": readings, "unavailable": unavailable, "errors": errors,
+            "wheel": status, "external_active": bool(external_sensors)}
 
 
-def configure_external(device, enabled):
-    global external_sensor, external_error
-    external_sensor = None
-    external_error = None
-    if not enabled:
+def select_mux(bus, mask):
+    bus.writeto(MUX_ADDRESS, bytes((mask,)))
+
+
+def new_tof(bus):
+    if TOF_ADDRESS not in bus.scan():
+        raise ValueError("No VL53L0X at address 0x29.")
+    if bus.readfrom_mem(TOF_ADDRESS, 0xC0, 3) != b"\xee\xaa\x10":
+        raise ValueError("The device at 0x29 has a different chip ID.")
+    return VL53L0X(bus, address=TOF_ADDRESS, io_timeout_ms=150)
+
+
+def configure_external(device, mode):
+    external_sensors.clear()
+    external_errors.clear()
+    if mode == "off":
         return {"external": False}
-    try:
-        bus = device.i2c
-        if 0x29 not in bus.scan():
-            return {"external": False, "reason": "external_missing"}
-        if bus.readfrom_mem(0x29, 0xC0, 3) != b"\xee\xaa\x10":
-            return {"external": False, "reason": "external_unknown"}
-        external_sensor = VL53L0X(bus, io_timeout_ms=500)
-    except Exception as error:
-        return {"external": False, "reason": "external_error", "detail": str(error)}
-    return {"external": True}
+    if mode not in ("single", "dual"):
+        raise ValueError("Invalid distance sensor mode.")
+    bus = device.i2c
+    if mode == "dual":
+        try:
+            select_mux(bus, 0)
+            if TOF_ADDRESS in bus.scan():
+                raise ValueError("Move the upstream VL53L0X to a multiplexer channel.")
+        except Exception as error:
+            external_errors.update({key: str(error) or type(error).__name__ for key in EXTERNAL_FIELDS})
+            return {"external": False, "count": 0, "expected": 2, "errors": external_errors}
+    channels = (0, 1) if mode == "dual" else (None,)
+    for key, channel in zip(EXTERNAL_FIELDS, channels):
+        try:
+            if channel is None:
+                sensor = new_tof(bus)
+            else:
+                try:
+                    select_mux(bus, 1 << channel)
+                    sensor = new_tof(bus)
+                finally:
+                    select_mux(bus, 0)
+            external_sensors[key] = (channel, sensor)
+        except Exception as error:
+            external_errors[key] = str(error) or type(error).__name__
+    return {"external": bool(external_sensors), "count": len(external_sensors),
+            "expected": len(channels), "errors": external_errors}
 
 
 def test_servo(device, name, target):
@@ -263,6 +300,22 @@ def stop_robot():
     wheel_run.stop()
     robot.stop()
     return {"closed": True}
+
+
+def run_command(action, value):
+    if action == "sample":
+        return telemetry(robot, value is True)
+    if action == "wheels":
+        return wheel_run.set_targets(*value)
+    if wheel_run.status() == "wheel_running":
+        raise RuntimeError("Stop the wheel test before using accessories.")
+    if action == "servo":
+        return test_servo(robot, *value)
+    if action == "led":
+        return set_led(robot, *value)
+    if action == "external":
+        return configure_external(robot, value)
+    raise ValueError("Unknown diagnostic command.")
 
 
 def emit(value):
